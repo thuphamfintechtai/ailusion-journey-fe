@@ -82,7 +82,11 @@ function writeSession(session: Session | null) {
 let refreshing: Promise<Session> | null = null
 
 function refreshSession(stale: Session): Promise<Session> {
-  refreshing ??= (async () => {
+  refreshing ??= withRefreshLock(async () => {
+    // Trong lúc đợi khoá, tab khác có thể đã đổi xong: dùng luôn bản mới đó.
+    const latest = parseSession(getSnapshot())
+    if (latest && latest.tokens.refresh_token !== stale.tokens.refresh_token)
+      return latest
     try {
       const tokens = await authApi.refresh(stale.tokens.refresh_token)
       const next = { tokens, user: stale.user }
@@ -97,11 +101,17 @@ function refreshSession(stale: Session): Promise<Session> {
       )
         return current
       throw err
-    } finally {
-      refreshing = null
     }
-  })()
+  }).finally(() => {
+    refreshing = null
+  })
   return refreshing
+}
+
+/** Mỗi lúc chỉ một tab đổi token (trình duyệt cũ không có Web Locks thì chạy thẳng). */
+async function withRefreshLock<T>(run: () => Promise<T>): Promise<T> {
+  if (!navigator.locks) return run()
+  return await navigator.locks.request("ailusion.refresh", run)
 }
 
 function parseSession(raw: string | null | undefined): Session | null {
@@ -161,7 +171,10 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       let fresh: Session
       try {
         fresh = await refreshSession(current)
-      } catch {
+      } catch (err) {
+        // Chỉ đăng xuất khi máy chủ nói phiên đã hết. Rớt mạng hay máy chủ lỗi thì giữ phiên,
+        // để lần gọi sau thử lại.
+        if (!(err instanceof ApiError) || err.status !== 401) throw err
         try {
           sessionStorage.setItem(SESSION_EXPIRED_KEY, String(Date.now()))
         } catch {
