@@ -32,7 +32,23 @@ export type ChatMessage = {
   /** Lộ trình lập trong cuộc trò chuyện, lưu nguyên để mở lại vẫn hiện đầy đủ. */
   plan?: { form: TripForm; result: ItineraryResult } | null
 }
-export type ChatHistory = { thread_id: string; messages: ChatMessage[] }
+/** Lộ trình chạy nền ở máy chủ. Xong thì lộ trình nằm trong tin nhắn của hội thoại. */
+export type PlanJob = {
+  plan_thread_id: string
+  thread_id: string
+  status: "running" | "done" | "failed"
+  form: TripForm
+  /** Giây kể từ epoch. */
+  started_at: number | null
+  error: string | null
+  code: string | null
+}
+export type ChatHistory = {
+  thread_id: string
+  messages: ChatMessage[]
+  /** Chỉ có khi lộ trình gần nhất đang chạy hoặc vừa hỏng. */
+  plan_job?: PlanJob | null
+}
 export type ChatThread = {
   thread_id: string
   /** Câu hỏi đầu tiên (rút gọn), người dùng đổi tên được. */
@@ -239,10 +255,10 @@ export const chat = {
     request<TripState>(`/chat/threads/${threadId}/trip-info`, { token }),
 
   /**
-   * Bấm "Lập lộ trình" trong form của trang chat: lưu bản form đã xác nhận, lập lộ trình
-   * (theo dõi tiến độ bằng `streamPlanEvents` với `planThreadId`), rồi lộ trình dạng chữ
-   * được lưu vào cuộc trò chuyện. Mất 20–60 giây. Chưa có hội thoại (`threadId` null) thì BE
-   * tạo hội thoại mới, mã trả về ở `thread_id`.
+   * Bấm "Lập lộ trình" trong form của trang chat: máy chủ nhận việc rồi trả lời ngay, lộ
+   * trình chạy nền vài phút và tự lưu vào cuộc trò chuyện (hỏi tiếp bằng `planJob`, tiến độ
+   * từng bước ở `streamPlanEvents`). Gửi lại cùng `planThreadId` thì nhận lại đúng việc đó,
+   * không lập hai lần. Chưa có hội thoại (`threadId` null) thì BE tạo mới, mã ở `thread_id`.
    */
   plan: (
     token: string,
@@ -251,14 +267,17 @@ export const chat = {
     planThreadId: string,
     trip: TripInfo
   ) =>
-    request<ChatPlanReply>(
+    request<PlanJob>(
       threadId ? `/chat/threads/${threadId}/plan` : "/chat/plan",
       {
         method: "POST",
         token,
-        body: { form, plan_thread_id: planThreadId, trip },
+        body: { form, plan_thread_id: planThreadId, trip, background: true },
       }
     ),
+
+  planJob: (token: string, planThreadId: string) =>
+    request<PlanJob>(`/chat/plans/${planThreadId}`, { token }),
 
   /** Người dùng xác nhận form (bấm Lập lộ trình): các lượt chat sau dùng đúng bản này. */
   confirmTrip: (token: string, threadId: string, info: TripInfo) =>
@@ -287,18 +306,6 @@ export const chat = {
       body: JSON.stringify({ message, thread_id: threadId }),
       signal,
     }),
-}
-
-/** Lộ trình lập trong cuộc trò chuyện, kèm hai tin nhắn đã lưu vào hội thoại. */
-export type ChatPlanReply = {
-  /** Hội thoại chứa lộ trình — mới tạo nếu lập lộ trình từ khung chat trống. */
-  thread_id: string
-  /** `status` "need_info" = còn câu hỏi, chưa có gì được lưu vào hội thoại. */
-  plan: ItineraryResult
-  /** Form đã xác nhận, viết thành tin nhắn của người dùng. */
-  request_text: string
-  /** Lộ trình dạng markdown, tin nhắn của trợ lý. */
-  reply: string
 }
 
 /** Sự kiện backend đẩy về trong lúc trả lời. */
@@ -391,9 +398,17 @@ export const plan = {
       body: { ...form, thread_id: threadId },
     }),
 
-  events: (token: string, threadId: string, signal: AbortSignal) =>
+  events: (
+    token: string,
+    threadId: string,
+    signal: AbortSignal,
+    lastEventId?: string
+  ) =>
     fetch(`${API}/plan/${threadId}/events`, {
-      headers: { Authorization: `Bearer ${token}` },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(lastEventId ? { "Last-Event-ID": lastEventId } : {}),
+      },
       signal,
     }),
 }
@@ -454,35 +469,52 @@ export function newPlanThreadId(): string {
   return `plan-${Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("")}`
 }
 
+/** Sự kiện cuối của một lượt lập lộ trình. */
+export function isPlanEnd(event: PlanEvent): boolean {
+  return (
+    event.node === "turn" && (event.kind === "done" || event.kind === "error")
+  )
+}
+
 /**
- * Đọc stream tiến độ của một lần lập lộ trình.
+ * Đọc stream tiến độ của một lần lập lộ trình, tự nối lại từ sự kiện cuối đã nhận khi rớt
+ * mạng. Dừng sau sự kiện kết thúc lượt hoặc khi `signal` huỷ. Tiến độ chỉ là phần phụ nên
+ * không báo lỗi; kết quả lấy từ `chat.planJob`.
  *
- * Backend trả 404 cho tới khi `POST /plan` với mã này bắt đầu chạy, nên thử lại vài lần.
- * Stream tự đóng sau sự kiện kết thúc lượt (node "turn", kind "done" | "error").
+ * `getToken` thay vì một token cố định: chờ lâu thì access token có thể đã được đổi.
  */
 export async function* streamPlanEvents(
-  token: string,
+  getToken: () => string,
   threadId: string,
   signal: AbortSignal
 ): AsyncGenerator<PlanEvent> {
-  let response: Response | null = null
-  for (let attempt = 0; attempt < 10 && !signal.aborted; attempt++) {
+  let lastId: string | undefined
+  while (!signal.aborted) {
     try {
-      response = await plan.events(token, threadId, signal)
+      // 404 cho tới khi máy chủ bắt đầu chạy lượt này: đợi một chút rồi hỏi lại như rớt mạng.
+      const response = await plan.events(getToken(), threadId, signal, lastId)
+      if (response.ok && response.body)
+        for await (const event of readPlanEvents(response.body)) {
+          if (event.id) lastId = event.id
+          yield event
+          if (isPlanEnd(event)) return
+        }
     } catch {
-      return // mất kết nối hoặc đã huỷ: tiến độ chỉ là phần phụ, không báo lỗi
+      // rớt mạng hoặc đã huỷ
     }
-    if (response.status !== 404) break
-    await new Promise((resolve) => setTimeout(resolve, 500))
+    await sleep(1500, signal)
   }
-  if (!response?.ok || !response.body) return
+}
 
-  const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+async function* readPlanEvents(
+  body: ReadableStream<Uint8Array<ArrayBuffer>>
+): AsyncGenerator<PlanEvent> {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader()
   let buffer = ""
   try {
     while (true) {
       const { done, value } = await reader.read()
-      if (done) break
+      if (done) return
       buffer += value
       let boundary = buffer.indexOf("\n\n")
       while (boundary !== -1) {
@@ -492,11 +524,23 @@ export async function* streamPlanEvents(
         boundary = buffer.indexOf("\n\n")
       }
     }
-  } catch {
-    // huỷ giữa chừng
   } finally {
     reader.cancel().catch(() => {})
   }
+}
+
+/** Đợi `ms`, dừng sớm khi huỷ. */
+export function sleep(ms: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    if (signal.aborted) return resolve()
+    const done = () => {
+      clearTimeout(timer)
+      signal.removeEventListener("abort", done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal.addEventListener("abort", done)
+  })
 }
 
 function parsePlanFrame(frame: string): PlanEvent | null {

@@ -123,7 +123,6 @@ function emptyForm(): TripForm {
   }
 }
 
-/** Bỏ ô trống trước khi gửi: LLM service coi ô có trong body là "user đã điền". */
 const DRAFT_PREFIX = "ailusion:trip-draft:"
 
 /** Form đã gửi (chỉ ô đã điền) -> form đủ ô để hiện lại. */
@@ -150,7 +149,29 @@ function writeDraft(key: string | undefined, form: TripForm) {
   }
 }
 
-function clearDraft(key?: string) {
+/**
+ * Trợ lý chat điền thêm vào bản nháp: ô người dùng đã tự sửa thì giữ, ô còn để mặc định thì
+ * lấy theo chat. Các ô phụ thuộc nhau (ngày đi / về, số người, ngân sách) đi cùng nhau. Chỗ
+ * hai bên khác nhau được hỏi lại ngay trong form (`conflictsOf`).
+ */
+function keepOwn(own: TripForm, fromChat: TripForm): TripForm {
+  const blank = emptyForm()
+  const groups: (keyof TripForm)[][] = [
+    ["start_date", "end_date"],
+    ["group_size", "group_type", "kids_under_6", "kids_6_12", "seniors_65"],
+    ["budget", "budget_min", "budget_unit", "budget_unknown"],
+  ]
+  const edited = (key: keyof TripForm) =>
+    JSON.stringify(own[key] ?? null) !== JSON.stringify(blank[key] ?? null)
+  const next: Record<string, unknown> = { ...fromChat }
+  for (const key of Object.keys(own) as (keyof TripForm)[]) {
+    const group = groups.find((g) => g.includes(key)) ?? [key]
+    if (group.some(edited)) next[key] = own[key]
+  }
+  return next as TripForm
+}
+
+export function clearDraft(key?: string) {
   if (!key) return
   try {
     window.localStorage.removeItem(DRAFT_PREFIX + key)
@@ -159,6 +180,7 @@ function clearDraft(key?: string) {
   }
 }
 
+/** Bỏ ô trống trước khi gửi: LLM service coi ô có trong body là "user đã điền". */
 function toRequest(f: TripForm): TripForm {
   const out: Record<string, unknown> = {}
   const musts = (f.must_visits ?? [])
@@ -768,6 +790,13 @@ export function TripFormSheet({
 
   const prefillKey = prefill?.key ?? null
   const loadPrefill = React.useEffectEvent(() => prefill?.load())
+  const fillFromChat = React.useEffectEvent((info: TripInfo) => {
+    const hasDraft = touched || !!readDraft(draftKey)
+    setForm((f) => {
+      const filled = fromTripInfo(f, info).form
+      return hasDraft ? keepOwn(f, filled) : filled
+    })
+  })
   React.useEffect(() => {
     if (!open || !prefillKey || readKey.current === prefillKey) return
     readKey.current = prefillKey
@@ -780,7 +809,7 @@ export function TripFormSheet({
         if (cancelled || !state) return
         finished = true
         setChatInfo(state.info)
-        setForm((f) => fromTripInfo(f, state.info).form)
+        fillFromChat(state.info)
         setPrefillState({
           filled: fromTripInfo(emptyForm(), state.info).filled,
         })
@@ -799,10 +828,9 @@ export function TripFormSheet({
   function submit(event: React.FormEvent) {
     event.preventDefault()
     if (missing.length || conflicts.length) return
+    // Giữ bản nháp tới khi máy chủ nhận việc (trang chat xoá): gửi hỏng thì không phải điền lại.
+    writeDraft(draftKey, form)
     onPlan(toRequest(form), toTripInfo(form))
-    // Đã gửi: form nằm trong tin nhắn lộ trình (BE lưu), bỏ bản nháp.
-    clearDraft(draftKey)
-    clearDraft("new")
     setTouched(false)
     onOpenChange(false)
   }

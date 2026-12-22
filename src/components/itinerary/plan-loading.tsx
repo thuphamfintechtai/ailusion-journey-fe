@@ -7,7 +7,7 @@
  */
 
 import * as React from "react"
-import { Check, Circle, LoaderCircle } from "lucide-react"
+import { Check, Circle, LoaderCircle, WifiOff } from "lucide-react"
 
 import type { PlanEvent } from "@/lib/api"
 import { cn } from "@/lib/utils"
@@ -41,8 +41,8 @@ const STAGES: { phase: Phase; title: string; hint: string }[] = [
     hint: "Bản đồ, chi phí, đồ cần mang",
   },
 ]
-// Đo chạy thật (chuyến 3 ngày) mất 80–125 giây; quá mốc này thì nói thêm là sắp xong.
-const USUAL_SECONDS = 120
+// Lâu hơn mốc này thì nói rõ là đang lâu hơn thường lệ.
+const USUAL_SECONDS = 240
 
 function clock(seconds: number): string {
   const s = Math.max(0, Math.floor(seconds))
@@ -52,9 +52,15 @@ function clock(seconds: number): string {
 export function PlanLoading({
   events,
   destination,
+  startedAt,
+  offline = false,
 }: {
   events: PlanEvent[]
   destination: string
+  /** Lúc máy chủ nhận việc (giây epoch), để tải lại trang thì đồng hồ không đếm lại từ đầu. */
+  startedAt?: number | null
+  /** Trình duyệt đang không nối được tới máy chủ (lộ trình vẫn chạy ở đó). */
+  offline?: boolean
 }) {
   const [now, setNow] = React.useState(() => Date.now() / 1000)
   const [shown] = React.useState(() => Date.now() / 1000)
@@ -70,7 +76,7 @@ export function PlanLoading({
     const at = STAGES.findIndex((s) => s.phase === phase)
     return Math.max(most, at)
   }, 0)
-  const elapsed = now - (steps[0]?.start || shown)
+  const elapsed = now - (startedAt || steps[0]?.start || shown)
   const current = STAGES[stage]
 
   return (
@@ -89,8 +95,8 @@ export function PlanLoading({
           </p>
           <p className="text-[13.5px] leading-snug text-trip-ink-2">
             {elapsed < USUAL_SECONDS
-              ? "Thường mất 1–2 phút. Bạn cứ để trang mở, lộ trình sẽ hiện ngay tại đây."
-              : "Chuyến nhiều ngày, nhiều chỗ nên lâu hơn một chút — sắp xong rồi."}
+              ? "Thường mất 2–4 phút. Bạn có thể rời trang rồi quay lại, lộ trình tự lưu vào chuyến đi này."
+              : "Đang lâu hơn thường lệ. Máy vẫn làm tiếp, bạn có thể quay lại sau."}
           </p>
         </div>
         <span
@@ -100,6 +106,16 @@ export function PlanLoading({
           {clock(elapsed)}
         </span>
       </div>
+
+      {offline && (
+        <p
+          role="status"
+          className="flex items-start gap-2 rounded-lg bg-trip-sheet-2 px-3 py-2 text-[13.5px] leading-snug text-trip-ink-2"
+        >
+          <WifiOff aria-hidden className="mt-0.5 size-4 shrink-0" />
+          Mất kết nối, đang tự nối lại. Lộ trình vẫn được lập ở máy chủ.
+        </p>
+      )}
 
       <div
         role="progressbar"

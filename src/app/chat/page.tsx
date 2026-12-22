@@ -11,6 +11,7 @@ import {
 } from "@/components/chat/message-list"
 import { Brand } from "@/components/brand"
 import { ThreadList } from "@/components/chat/thread-list"
+import { clearDraft } from "@/components/itinerary/trip-form-sheet"
 import { TraceIds } from "@/components/trace-ids"
 import { Button } from "@/components/ui/button"
 import {
@@ -18,15 +19,29 @@ import {
   chat,
   newPlanThreadId,
   streamChat,
+  isPlanEnd,
+  sleep,
   streamPlanEvents,
+  type ChatHistory,
   type ChatThread,
+  type PlanJob,
   type TripInfo,
   type TripState,
 } from "@/lib/api"
+import {
+  forgetPlan,
+  recallPlan,
+  rememberPlan,
+  saveOpenForm,
+  takeOpenForm,
+} from "@/lib/active-plan"
 import { useAuth } from "@/lib/auth"
 import { peekPendingPrompt, takePendingPrompt } from "@/lib/pending-prompt"
 import { isItineraryResult, type TripForm } from "@/lib/itinerary"
 import { cn } from "@/lib/utils"
+
+/** Hỏi máy chủ lộ trình xong chưa. Tiến độ từng bước đi đường khác (stream), tới ngay. */
+const PLAN_POLL_MS = 3000
 
 export default function ChatPage() {
   const { user, token, loading, logout, authorized } = useAuth()
@@ -42,6 +57,10 @@ export default function ChatPage() {
   const [error, setError] = React.useState<string | null>(null)
   const [busy, setBusy] = React.useState(false)
   const [sidebarOpen, setSidebarOpen] = React.useState(false)
+  // Hội thoại đang mở có một lộ trình chưa xong.
+  const planning = messages.some(
+    (m) => m.plan && !m.plan.result && !m.plan.error
+  )
   // Form chuyến đi trợ lý điền dần theo từng lượt (sự kiện "trip" cuối mỗi câu trả lời).
   const [trip, setTrip] = React.useState<TripState | null>(null)
   const [formOpen, setFormOpen] = React.useState(false)
@@ -55,6 +74,11 @@ export default function ChatPage() {
     promise: Promise<TripState>
   } | null>(null)
   const abortRef = React.useRef<AbortController | null>(null)
+  // Theo dõi lộ trình đang chạy ở máy chủ. Huỷ khi chuyển hội thoại: chỉ thôi theo dõi, lộ
+  // trình vẫn chạy và mở lại hội thoại thì theo dõi tiếp.
+  const watchRef = React.useRef<AbortController | null>(null)
+  // Bản TripInfo của lượt lập lộ trình gần nhất: dùng lại khi trả lời câu hỏi lại.
+  const lastTripRef = React.useRef<TripInfo | null>(null)
   // Hội thoại được mở gần nhất; bấm liền hai cái thì kết quả về sau của cái cũ bị bỏ.
   const openingRef = React.useRef<string | null>(null)
 
@@ -64,10 +88,18 @@ export default function ChatPage() {
 
   // "/chat?form=1" (nút "Lập lộ trình"): mở sẵn form rồi bỏ tham số khỏi địa chỉ.
   React.useEffect(() => {
-    if (new URLSearchParams(window.location.search).get("form") !== "1") return
+    if (loading) return
+    const asked =
+      new URLSearchParams(window.location.search).get("form") === "1"
+    if (!token) {
+      // Phải đăng nhập trước: nhớ lại để vào xong vẫn mở form.
+      if (asked) saveOpenForm()
+      return
+    }
+    if (!takeOpenForm() && !asked) return
     setFormOpen(true)
-    router.replace("/chat")
-  }, [router])
+    if (asked) router.replace("/chat")
+  }, [loading, token, router])
 
   const refreshThreads = React.useCallback(async () => {
     if (!token) return
@@ -118,6 +150,30 @@ export default function ChatPage() {
     return () => window.clearTimeout(timer)
   }, [token])
 
+  // Tải lại trang giữa lúc lập lộ trình: quay về đúng chuyến đó và theo dõi tiếp.
+  const userId = user?.id
+  const resumePlan = React.useEffectEvent(async () => {
+    const saved = userId ? recallPlan(userId) : null
+    if (!saved || threadId || messages.length || formOpen) return
+    if (peekPendingPrompt()) return
+    let job: PlanJob
+    try {
+      job = await authorized((t) => chat.planJob(t, saved.planId))
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 404)
+        forgetPlan(saved.planId)
+      return
+    }
+    if (openingRef.current || abortRef.current || watchRef.current) return
+    if (job.status !== "running") forgetPlan(saved.planId)
+    await openThread(saved.threadId, job)
+  })
+  React.useEffect(() => {
+    if (!userId) return
+    const timer = window.setTimeout(() => void resumePlan(), 0)
+    return () => window.clearTimeout(timer)
+  }, [userId])
+
   // Esc đóng ngăn hội thoại trên mobile.
   React.useEffect(() => {
     if (!sidebarOpen) return
@@ -129,12 +185,18 @@ export default function ChatPage() {
   }, [sidebarOpen])
 
   // Dọn stream khi rời trang.
-  React.useEffect(() => () => abortRef.current?.abort(), [])
+  React.useEffect(
+    () => () => {
+      abortRef.current?.abort()
+      watchRef.current?.abort()
+    },
+    []
+  )
 
-  async function openThread(id: string) {
+  /** `lostJob`: lộ trình vừa theo dõi; hội thoại đã bị dọn vì lập hỏng thì hiện lỗi từ đây. */
+  async function openThread(id: string, lostJob?: PlanJob) {
     if (!token) return
-    abortRef.current?.abort()
-    abortRef.current = null
+    leaveThread()
     setBusy(false)
     setError(null)
     setThreadId(id)
@@ -145,34 +207,36 @@ export default function ChatPage() {
     try {
       const history = await authorized((t) => chat.history(t, id))
       if (openingRef.current !== id) return
-      const loaded = history.messages
-        .filter((m) => m.role === "human" || m.role === "ai")
-        .map((m): DisplayMessage => ({
-          role: m.role as "human" | "ai",
-          content: m.content,
-          // Lộ trình đã lưu: dựng lại khung đầy đủ (3 phương án, lịch, bản đồ). Lộ trình lưu
-          // theo dạng của pipeline cũ thì chỉ hiện bản chữ (`content`).
-          plan:
-            m.plan && isItineraryResult(m.plan.result)
-              ? {
-                  id: m.plan.result.thread_id,
-                  form: m.plan.form,
-                  events: m.plan.result.trace ?? [],
-                  result: m.plan.result,
-                }
-              : undefined,
-        }))
-      setMessages(loaded)
+      setMessages(toDisplay(history))
+      if (history.plan_job?.status === "running")
+        void watchPlan(history.plan_job.plan_thread_id, id)
     } catch (err) {
       if (openingRef.current !== id) return
+      if (
+        lostJob?.status === "failed" &&
+        err instanceof ApiError &&
+        err.status === 404
+      ) {
+        setThreadId(null)
+        setMessages(planMessages(lostJob))
+        return
+      }
       setMessages([])
       setError(err instanceof Error ? err.message : "Không tải được hội thoại")
     }
   }
 
-  function newThread() {
+  /** Rời hội thoại đang mở: thôi nhận chữ và thôi theo dõi lộ trình của nó. */
+  function leaveThread() {
     abortRef.current?.abort()
     abortRef.current = null
+    watchRef.current?.abort()
+    watchRef.current = null
+    lastTripRef.current = null
+  }
+
+  function newThread() {
+    leaveThread()
     openingRef.current = null
     setSidebarOpen(false)
     setBusy(false)
@@ -197,7 +261,7 @@ export default function ChatPage() {
 
   /** `echo: false` khi gửi lại một câu đã có sẵn trên màn hình (nút "Hỏi lại"). */
   async function send(message: string, { echo = true } = {}) {
-    if (!token) return
+    if (!token || planning) return
 
     const controller = new AbortController()
     abortRef.current = controller
@@ -316,89 +380,175 @@ export default function ChatPage() {
    * Bấm "Lập lộ trình" trong form: lập lộ trình ngay trong cuộc trò chuyện. Tin của người
    * dùng là form đã xác nhận; câu trả lời hiện tiến độ từng bước rồi lộ trình đầy đủ.
    */
-  // Bản TripInfo của lượt lập lộ trình gần nhất: dùng lại khi trả lời câu hỏi lại.
-  const lastTripRef = React.useRef<TripInfo | null>(null)
-
   async function startPlan(
     planForm: TripForm,
     info: TripInfo | null = lastTripRef.current
   ) {
     if (info) lastTripRef.current = info
-    if (!token || busy) return
-    // Chưa có hội thoại (chuyến đi mới): BE tạo hội thoại khi lập lộ trình, trả mã về sau.
+    if (!token || busy || planning) return
+    // Chưa có hội thoại (chuyến đi mới): BE tạo hội thoại ngay khi nhận việc.
     const chatThread = threadId
     const id = newPlanThreadId()
-    const progress = new AbortController()
-    const updatePlan = (
-      change: (
-        plan: NonNullable<DisplayMessage["plan"]>
-      ) => Partial<NonNullable<DisplayMessage["plan"]>>,
-      content?: string
-    ) =>
-      setMessages((prev) =>
-        prev.map((m) =>
-          m.plan?.id === id
-            ? {
-                ...m,
-                content: content ?? m.content,
-                plan: { ...m.plan, ...change(m.plan) },
-              }
-            : m
-        )
-      )
+    const controller = new AbortController()
+    watchRef.current?.abort()
+    watchRef.current = controller
 
     setError(null)
-    setBusy(true)
     setMessages((prev) => [
-      ...prev,
-      {
-        role: "human",
-        content: `Lập lộ trình: ${planForm.destination}, ${planForm.start_date} → ${planForm.end_date}, ${planForm.group_size} người`,
-      },
-      { role: "ai", content: "", plan: { id, form: planForm, events: [] } },
+      ...withoutFailedPlan(prev),
+      ...planMessages({
+        plan_thread_id: id,
+        form: planForm,
+        started_at: Date.now() / 1000,
+      }),
     ])
 
-    // Tiến độ chạy song song với request chính; lỗi ở đây không ảnh hưởng kết quả.
-    void (async () => {
-      for await (const event of streamPlanEvents(token, id, progress.signal))
-        updatePlan((plan) => ({ events: [...plan.events, event] }))
-    })()
-
     try {
-      const reply = await authorized((t) =>
-        chat.plan(t, chatThread, planForm, id, info ?? emptyTrip(planForm))
-      )
-      // Tin của người dùng lấy đúng bản chữ đã lưu, để mở lại hội thoại thấy y như vậy.
-      // Còn câu hỏi lại (need_info) thì giữ chữ tạm, câu hỏi hiện ngay dưới.
-      if (reply.request_text)
-        setMessages((prev) => {
-          const at = prev.findIndex((m) => m.plan?.id === id)
-          return prev.map((m, i) =>
-            i === at - 1 && m.role === "human"
-              ? { ...m, content: reply.request_text }
-              : m
-          )
-        })
-      updatePlan(() => ({ result: reply.plan }), reply.reply || undefined)
+      const job = await sendPlan(chatThread, planForm, id, info)
+      if (userId) rememberPlan({ userId, planId: id, threadId: job.thread_id })
+      // Máy chủ đã giữ form: bỏ bản nháp.
+      clearDraft(chatThread ?? "new")
+      clearDraft("new")
+      if (controller.signal.aborted) return
       if (!chatThread) {
-        setThreadId(reply.thread_id)
+        openingRef.current = job.thread_id
+        setThreadId(job.thread_id)
         addThreadOptimistically(
-          reply.thread_id,
+          job.thread_id,
           `Lập lộ trình ${planForm.destination}`
         )
       }
+      void watchPlan(id, job.thread_id)
     } catch (err) {
-      updatePlan(() => ({
-        error:
-          err instanceof ApiError
-            ? err.message
-            : "Không lập được lộ trình, vui lòng thử lại.",
-      }))
+      if (!controller.signal.aborted)
+        updatePlan(id, () => ({ error: planErrorText(err) }))
     } finally {
-      setBusy(false)
-      // Để stream kịp nhận sự kiện kết thúc rồi mới đóng.
-      setTimeout(() => progress.abort(), 1500)
       void refreshThreads()
+    }
+  }
+
+  /** Gửi yêu cầu; rớt mạng thì gửi lại với cùng mã nên máy chủ không lập hai lần. */
+  async function sendPlan(
+    chatThread: string | null,
+    form: TripForm,
+    id: string,
+    info: TripInfo | null
+  ): Promise<PlanJob> {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        return await authorized((t) =>
+          chat.plan(t, chatThread, form, id, info ?? emptyTrip(form))
+        )
+      } catch (err) {
+        const lost =
+          err instanceof ApiError && (err.status === 0 || err.status >= 502)
+        if (!lost || attempt === 3) throw err
+        await new Promise((resolve) => setTimeout(resolve, attempt * 1000))
+      }
+    }
+  }
+
+  function updatePlan(
+    id: string,
+    change: (
+      plan: NonNullable<DisplayMessage["plan"]>
+    ) => Partial<NonNullable<DisplayMessage["plan"]>>
+  ) {
+    setMessages((prev) =>
+      prev.map((m) =>
+        m.plan?.id === id ? { ...m, plan: { ...m.plan, ...change(m.plan) } } : m
+      )
+    )
+  }
+
+  /**
+   * Theo dõi lộ trình đang chạy ở máy chủ tới khi xong. Rớt mạng thì báo và hỏi lại tới khi
+   * nối được; chuyển hội thoại thì thôi (lộ trình vẫn chạy).
+   */
+  async function watchPlan(id: string, chatThread: string) {
+    watchRef.current?.abort()
+    const controller = new AbortController()
+    watchRef.current = controller
+    const { signal } = controller
+    let accessToken = token ?? ""
+    let nudge = () => {}
+
+    void (async () => {
+      for await (const event of streamPlanEvents(
+        () => accessToken,
+        id,
+        signal
+      )) {
+        updatePlan(id, (plan) => ({ events: [...plan.events, event] }))
+        // Vừa xong: hỏi kết quả ngay (chừa chút thời gian cho máy chủ lưu), khỏi đợi nhịp sau.
+        if (isPlanEnd(event)) setTimeout(() => nudge(), 400)
+      }
+    })()
+    const onBack = () => {
+      if (!document.hidden) nudge()
+    }
+    window.addEventListener("online", onBack)
+    document.addEventListener("visibilitychange", onBack)
+
+    try {
+      while (!signal.aborted) {
+        try {
+          const job = await authorized((t) => {
+            accessToken = t
+            return chat.planJob(t, id)
+          })
+          if (signal.aborted) return
+          if (job.status === "done") {
+            // Lộ trình và câu trả lời đã nằm trong hội thoại: đọc lại đúng bản đã lưu.
+            const history = await authorized((t) => chat.history(t, chatThread))
+            if (signal.aborted) return
+            forgetPlan(id)
+            setMessages(toDisplay(history))
+            void refreshThreads()
+            return
+          }
+          if (job.status === "failed") {
+            forgetPlan(id)
+            updatePlan(id, () => ({ error: planErrorText(job) }))
+            await dropMissingThread(chatThread, signal)
+            void refreshThreads()
+            return
+          }
+          updatePlan(id, () => ({ offline: false }))
+        } catch (err) {
+          if (signal.aborted) return
+          if (err instanceof ApiError && err.status === 401) return
+          if (err instanceof ApiError && err.status === 404) {
+            forgetPlan(id)
+            updatePlan(id, () => ({ error: planErrorText(null) }))
+            return
+          }
+          updatePlan(id, () => ({ offline: true }))
+        }
+        await Promise.race([
+          sleep(PLAN_POLL_MS, signal),
+          new Promise<void>((resolve) => {
+            nudge = resolve
+          }),
+        ])
+      }
+    } finally {
+      window.removeEventListener("online", onBack)
+      document.removeEventListener("visibilitychange", onBack)
+      controller.abort()
+      if (watchRef.current === controller) watchRef.current = null
+    }
+  }
+
+  /** Lập hỏng từ khung chat trống thì máy chủ dọn hội thoại rỗng: quay về "chuyến mới". */
+  async function dropMissingThread(id: string, signal: AbortSignal) {
+    try {
+      await authorized((t) => chat.history(t, id))
+    } catch (err) {
+      if (signal.aborted || !(err instanceof ApiError) || err.status !== 404)
+        return
+      openingRef.current = null
+      setThreadId(null)
     }
   }
 
@@ -541,7 +691,7 @@ export default function ChatPage() {
               className="flex items-center gap-1.5 text-xs text-muted-foreground"
               aria-live="polite"
             >
-              {busy ? (
+              {busy || planning ? (
                 <>
                   <span className="flex gap-0.5" aria-hidden>
                     {[0, 120, 240].map((d) => (
@@ -553,7 +703,9 @@ export default function ChatPage() {
                     ))}
                   </span>
                   <span className="text-primary">
-                    Trợ lý đang soạn câu trả lời…
+                    {planning
+                      ? "Đang lập lộ trình…"
+                      : "Trợ lý đang soạn câu trả lời…"}
                   </span>
                 </>
               ) : turnCount > 0 ? (
@@ -587,7 +739,7 @@ export default function ChatPage() {
           <MessageList
             messages={messages}
             userName={user?.full_name}
-            busy={busy}
+            busy={busy || planning}
             onSuggest={(prompt) => void send(prompt)}
             onRetry={retry}
             onOpenForm={() => setFormOpen(true)}
@@ -610,6 +762,7 @@ export default function ChatPage() {
           onSend={(message) => void send(message)}
           onStop={() => abortRef.current?.abort()}
           busy={busy}
+          planning={planning}
           threadId={threadId}
           tripPrefill={tripPrefill}
           lastForm={lastForm}
@@ -620,6 +773,77 @@ export default function ChatPage() {
       </main>
     </div>
   )
+}
+
+/** Tin nhắn đã lưu -> tin nhắn trên màn hình, kèm lộ trình đang chạy hoặc vừa hỏng. */
+function toDisplay(history: ChatHistory): DisplayMessage[] {
+  const saved = history.messages
+    .filter((m) => m.role === "human" || m.role === "ai")
+    .map((m): DisplayMessage => ({
+      role: m.role as "human" | "ai",
+      content: m.content,
+      // Lộ trình đã lưu: dựng lại khung đầy đủ (3 phương án, lịch, bản đồ). Lộ trình lưu
+      // theo dạng của pipeline cũ thì chỉ hiện bản chữ (`content`).
+      plan:
+        m.plan && isItineraryResult(m.plan.result)
+          ? {
+              id: m.plan.result.thread_id,
+              form: m.plan.form,
+              events: m.plan.result.trace ?? [],
+              result: m.plan.result,
+            }
+          : undefined,
+    }))
+  return history.plan_job
+    ? [...saved, ...planMessages(history.plan_job)]
+    : saved
+}
+
+/** Cặp tin nhắn của một lộ trình chưa có kết quả: yêu cầu, và khung tiến độ (hoặc lỗi). */
+function planMessages(
+  job: Pick<PlanJob, "plan_thread_id" | "form" | "started_at"> &
+    Partial<PlanJob>
+): DisplayMessage[] {
+  const { form } = job
+  return [
+    {
+      role: "human",
+      content: `Lập lộ trình: ${form.destination}, ${form.start_date} → ${form.end_date}, ${form.group_size} người`,
+    },
+    {
+      role: "ai",
+      content: "",
+      plan: {
+        id: job.plan_thread_id,
+        form,
+        events: [],
+        startedAt: job.started_at,
+        error: job.status === "failed" ? planErrorText(job) : undefined,
+      },
+    },
+  ]
+}
+
+/** Lập lại sau khi hỏng: bỏ cặp tin hỏng ở cuối, không để thẻ lỗi cũ chồng lên. */
+function withoutFailedPlan(messages: DisplayMessage[]): DisplayMessage[] {
+  return messages.at(-1)?.plan?.error ? messages.slice(0, -2) : messages
+}
+
+/** Vì sao chưa lập được, bằng lời người dùng hiểu và làm tiếp được. */
+function planErrorText(problem: unknown): string {
+  const kept = "Thông tin bạn điền vẫn còn, bấm Lập lại nhé."
+  const { code, message, error } = (problem ?? {}) as {
+    code?: string | null
+    message?: string
+    error?: string | null
+  }
+  const text = error ?? message
+  if (code === "upstream_unavailable" || code === "internal_error")
+    return `Máy chủ lập lộ trình đang trục trặc. ${kept}`
+  if (problem instanceof ApiError && problem.status === 0)
+    return `Không kết nối được tới máy chủ. ${kept}`
+  if (code && text) return text
+  return `Có lỗi khi lập lộ trình. ${kept}`
 }
 
 /** TripInfo tối thiểu khi trả lời câu hỏi lại mà chưa có bản form chat (mở lại hội thoại cũ). */

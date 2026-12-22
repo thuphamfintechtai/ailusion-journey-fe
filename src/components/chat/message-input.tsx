@@ -13,6 +13,8 @@ type Props = {
   onSend: (message: string) => void
   onStop: () => void
   busy: boolean
+  /** Đang lập lộ trình (chạy ở máy chủ): chưa gửi tiếp được, và không có gì để dừng ở đây. */
+  planning: boolean
   /** Hội thoại đang mở, để form làm lại từ đầu khi đổi chuyến. */
   threadId: string | null
   /** Điền sẵn form từ cuộc trò chuyện; xem `TripFormSheet`. */
@@ -32,6 +34,7 @@ export function MessageInput({
   onSend,
   onStop,
   busy,
+  planning,
   threadId,
   tripPrefill,
   lastForm,
@@ -52,7 +55,7 @@ export function MessageInput({
 
   function submit() {
     const message = value.trim()
-    if (!message || busy) return
+    if (!message || busy || planning) return
     onSend(message)
     setValue("")
   }
@@ -95,12 +98,13 @@ export function MessageInput({
             // Tải sẵn thông tin điền form từ lúc rê chuột / chạm, để form mở ra là đủ ô.
             onPointerEnter={() => void tripPrefill?.load().catch(() => {})}
             onFocus={() => void tripPrefill?.load().catch(() => {})}
-            disabled={busy}
-            className="inline-flex h-9 items-center gap-1.5 rounded-full border border-border bg-muted/50 px-3 text-[13px] font-semibold text-foreground transition-colors outline-none hover:border-primary/40 hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/40 disabled:opacity-50"
+            disabled={busy || planning}
+            className="inline-flex h-11 items-center gap-1.5 rounded-full border border-border bg-muted/50 px-3 text-[13px] font-semibold text-foreground transition-colors outline-none hover:border-primary/40 hover:bg-accent focus-visible:ring-[3px] focus-visible:ring-ring/40 disabled:opacity-50 sm:h-9"
           >
             <ClipboardList className="size-4 text-primary" />
-            <span className="max-[380px]:sr-only">
-              Điền thông tin chuyến đi
+            <span>
+              Điền thông tin
+              <span className="max-[380px]:sr-only"> chuyến đi</span>
             </span>
           </button>
 
@@ -128,9 +132,9 @@ export function MessageInput({
             <button
               type="button"
               onClick={submit}
-              disabled={!value.trim()}
-              title="Gửi (Enter)"
-              className="grid size-10 place-items-center rounded-full bg-brand text-white shadow-md shadow-primary/30 transition-[transform,opacity] outline-none hover:scale-105 focus-visible:ring-[3px] focus-visible:ring-primary/40 disabled:scale-100 disabled:bg-muted disabled:bg-none disabled:text-muted-foreground disabled:shadow-none"
+              disabled={!value.trim() || planning}
+              title={planning ? "Đợi lập xong lộ trình" : "Gửi (Enter)"}
+              className="grid size-11 place-items-center rounded-full bg-brand text-white shadow-md shadow-primary/30 transition-[transform,opacity] outline-none hover:scale-105 focus-visible:ring-[3px] focus-visible:ring-primary/40 disabled:scale-100 disabled:bg-muted disabled:bg-none disabled:text-muted-foreground disabled:shadow-none sm:size-10"
             >
               <ArrowUp className="size-5" />
               <span className="sr-only">Gửi</span>

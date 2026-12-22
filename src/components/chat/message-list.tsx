@@ -46,6 +46,9 @@ export type DisplayMessage = {
     events: PlanEvent[]
     result?: ItineraryResult
     error?: string
+    startedAt?: number | null
+    /** Đang mất kết nối tới máy chủ. */
+    offline?: boolean
   }
 }
 
@@ -373,8 +376,9 @@ function PlanBubble({
       <ErrorCard
         title="Chưa lập được lộ trình"
         message={plan.error}
-        retryLabel="Mở lại form"
-        onRetry={onOpenForm}
+        retryLabel="Lập lại"
+        onRetry={() => onAnswer(plan.form)}
+        secondary={{ label: "Sửa form", onClick: onOpenForm }}
       />
     )
   return (
@@ -396,6 +400,8 @@ function PlanBubble({
           <PlanLoading
             events={plan.events}
             destination={plan.form.destination}
+            startedAt={plan.startedAt}
+            offline={plan.offline}
           />
           <PlanTrace events={plan.events} running collapsible />
         </>
@@ -409,11 +415,13 @@ function ErrorCard({
   message,
   retryLabel,
   onRetry,
+  secondary,
 }: {
   title: string
   message: string
   retryLabel: string
   onRetry: () => void
+  secondary?: { label: string; onClick: () => void }
 }) {
   return (
     <div
@@ -423,18 +431,29 @@ function ErrorCard({
       <span className="grid size-8 shrink-0 place-items-center rounded-full bg-destructive/10 text-destructive">
         <AlertTriangle className="size-4" />
       </span>
-      <div className="min-w-0 flex-1">
+      <div className="min-w-0 flex-1 basis-48">
         <p className="font-semibold">{title}</p>
         <p className="text-muted-foreground">{message}</p>
       </div>
-      <button
-        type="button"
-        onClick={onRetry}
-        className="inline-flex items-center gap-1.5 rounded-full bg-foreground px-4 py-2 text-sm font-semibold text-background outline-none hover:bg-foreground/90 focus-visible:ring-[3px] focus-visible:ring-ring/40"
-      >
-        <RotateCcw className="size-3.5" />
-        {retryLabel}
-      </button>
+      <div className="ml-auto flex items-center gap-2">
+        {secondary && (
+          <button
+            type="button"
+            onClick={secondary.onClick}
+            className="inline-flex min-h-11 items-center rounded-full px-3 text-sm font-semibold outline-none hover:underline focus-visible:ring-[3px] focus-visible:ring-ring/40 sm:min-h-9"
+          >
+            {secondary.label}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={onRetry}
+          className="inline-flex min-h-11 items-center gap-1.5 rounded-full bg-foreground px-4 py-2 text-sm font-semibold text-background outline-none hover:bg-foreground/90 focus-visible:ring-[3px] focus-visible:ring-ring/40 sm:min-h-9"
+        >
+          <RotateCcw className="size-3.5" />
+          {retryLabel}
+        </button>
+      </div>
     </div>
   )
 }
