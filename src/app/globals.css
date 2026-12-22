@@ -278,3 +278,12 @@
     )
     0 0 / 16px 5px repeat-x;
 }
+
+/* iPhone tự phóng to trang khi chạm vào ô chữ nhỏ hơn 16px, rồi không thu lại. */
+@media (pointer: coarse) and (max-width: 767px) {
+  input:not([type="checkbox"], [type="radio"]),
+  select,
+  textarea {
+    font-size: 16px;
+  }
+}

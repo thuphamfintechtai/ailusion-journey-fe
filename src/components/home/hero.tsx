@@ -120,16 +120,20 @@ export function Hero() {
 
 /**
  * Video nền phủ lên ảnh của slide. Ảnh bên dưới vẫn hiện trong lúc video tải, và là thứ
- * duy nhất hiện khi người dùng chọn giảm chuyển động.
+ * duy nhất hiện trên điện thoại, hoặc khi người dùng chọn giảm chuyển động.
  */
 function SlideVideo({ src, playing }: { src: string; playing: boolean }) {
   const ref = React.useRef<HTMLVideoElement>(null)
   const [ready, setReady] = React.useState(false)
-  const [reduceMotion, setReduceMotion] = React.useState(true)
+  const [allowed, setAllowed] = React.useState(false)
 
   React.useEffect(() => {
-    const media = window.matchMedia("(prefers-reduced-motion: reduce)")
-    const update = () => setReduceMotion(media.matches)
+    // Video nặng gần 8 MB: điện thoại và người bật tiết kiệm dữ liệu chỉ xem ảnh.
+    const media = window.matchMedia(
+      "(min-width: 768px) and (prefers-reduced-motion: no-preference)"
+    )
+    const { connection } = navigator as { connection?: { saveData?: boolean } }
+    const update = () => setAllowed(media.matches && !connection?.saveData)
     update()
     media.addEventListener("change", update)
     return () => media.removeEventListener("change", update)
@@ -157,9 +161,9 @@ function SlideVideo({ src, playing }: { src: string; playing: boolean }) {
     void play()
     document.addEventListener("visibilitychange", onVisible)
     return () => document.removeEventListener("visibilitychange", onVisible)
-  }, [playing, reduceMotion])
+  }, [playing, allowed])
 
-  if (reduceMotion) return null
+  if (!allowed) return null
 
   return (
     <video
